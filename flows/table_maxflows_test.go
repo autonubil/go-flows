@@ -43,20 +43,44 @@ func feed(tab *FlowTable, n int, prefix string, when DateTimeNanoseconds) {
 	}
 }
 
-func TestMaxFlowsRefusesNewFlowsWhenFull(t *testing.T) {
+// At the cap a new flow is not refused: the flow nearest its timeout is exported early to make room.
+func TestMaxFlowsExportsOldestWhenFull(t *testing.T) {
 	tab := newTestTable(3)
-	feed(tab, 5, "a", SecondsInNanoseconds)
+	feed(tab, 3, "a", SecondsInNanoseconds)
+	tab.Event(testEvent{key: "a1", when: 2 * SecondsInNanoseconds}) // a1 and a2 are busier than a0
+	tab.Event(testEvent{key: "a2", when: 2 * SecondsInNanoseconds})
+	tab.Event(testEvent{key: "b0", when: 3 * SecondsInNanoseconds})
 
 	if got := len(tab.flows); got != 3 {
 		t.Fatalf("flows in table = %d, want 3", got)
 	}
-	if got := tab.DroppedFlows(); got != 2 {
-		t.Fatalf("dropped = %d, want 2", got)
+	if got := tab.DroppedFlows(); got != 0 {
+		t.Fatalf("dropped = %d, want 0", got)
 	}
-	// A packet for a flow the table already holds is never refused.
-	tab.Event(testEvent{key: "a0", when: SecondsInNanoseconds})
-	if got := tab.DroppedFlows(); got != 2 {
-		t.Fatalf("dropped after packet for tracked flow = %d, want 2", got)
+	if got := tab.EvictedFlows(); got != 1 {
+		t.Fatalf("evicted = %d, want 1", got)
+	}
+	if _, ok := tab.flows["a0"]; ok {
+		t.Errorf("a0, idle longest, still tracked")
+	}
+	for _, k := range []string{"a1", "a2", "b0"} {
+		if _, ok := tab.flows[k]; !ok {
+			t.Errorf("flow %s not tracked", k)
+		}
+	}
+}
+
+// A larger table frees a tenth of its cap at once, so the sort that picks the flows stays rare.
+func TestMaxFlowsEvictsATenthAtOnce(t *testing.T) {
+	tab := newTestTable(100)
+	feed(tab, 100, "a", SecondsInNanoseconds)
+	tab.Event(testEvent{key: "b0", when: 2 * SecondsInNanoseconds})
+
+	if got := tab.EvictedFlows(); got != 10 {
+		t.Fatalf("evicted = %d, want 10", got)
+	}
+	if got := len(tab.flows); got != 91 {
+		t.Fatalf("flows in table = %d, want 91", got)
 	}
 }
 

@@ -24,6 +24,9 @@ type EventTable interface {
 	// DroppedFlows returns how many new flows all tables refused because they were at
 	// FlowOptions.MaxFlows. Safe to call while the table is running.
 	DroppedFlows() uint64
+	// EvictedFlows returns how many flows all tables exported early to make room at
+	// FlowOptions.MaxFlows. Safe to call while the table is running.
+	EvictedFlows() uint64
 	usage() []bufferUsage
 	event(buffer *shallowMultiPacketBuffer)
 	flush()
@@ -80,6 +83,10 @@ func (sft *singleFlowTable) PrintStats(w io.Writer) {
 
 func (sft *singleFlowTable) DroppedFlows() uint64 {
 	return sft.table.DroppedFlows()
+}
+
+func (sft *singleFlowTable) EvictedFlows() uint64 {
+	return sft.table.EvictedFlows()
 }
 
 func (sft *singleFlowTable) getDecodeStats() *decodeStats {
@@ -235,6 +242,14 @@ func (pft *parallelFlowTable) DroppedFlows() uint64 {
 	var sum uint64
 	for _, table := range pft.tables {
 		sum += table.DroppedFlows()
+	}
+	return sum
+}
+
+func (pft *parallelFlowTable) EvictedFlows() uint64 {
+	var sum uint64
+	for _, table := range pft.tables {
+		sum += table.EvictedFlows()
 	}
 	return sum
 }

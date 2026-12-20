@@ -2,6 +2,7 @@ package flows
 
 import (
 	"log"
+	"sort"
 	"sync/atomic"
 )
 
@@ -19,6 +20,8 @@ type TableStats struct {
 	// Dropped is the number of packets that would have opened a new flow while the table was at
 	// MaxFlows. Updated atomically, so DroppedFlows can be read while the table is running.
 	Dropped uint64
+	// Evicted is the number of flows exported early to make room at MaxFlows. Updated atomically.
+	Evicted uint64
 }
 
 // FlowTable holds flows assigned to flow keys and handles expiry, events, and flow creation.
@@ -164,7 +167,8 @@ func (tab *FlowTable) Event(event Event) {
 // full reports whether the table is at MaxFlows. At the cap it first expires whatever has timed out,
 // since the caller's periodic Expire can be far off and most of a full table is usually idle flows
 // waiting for it. That sweep walks the whole table, so it runs at most once per second of packet
-// time; in between, new flows are refused outright.
+// time. A table still full after it exports the flows closest to their timeout early (evictBatch),
+// so MaxFlows bounds memory without losing the traffic of new flows.
 func (tab *FlowTable) full(when DateTimeNanoseconds) bool {
 	if tab.MaxFlows <= 0 || len(tab.flows) < tab.MaxFlows {
 		return false
@@ -173,7 +177,48 @@ func (tab *FlowTable) full(when DateTimeNanoseconds) bool {
 		tab.lastFull = when
 		tab.Expire(when)
 	}
+	if len(tab.flows) >= tab.MaxFlows {
+		tab.evictBatch(when)
+	}
 	return len(tab.flows) >= tab.MaxFlows
+}
+
+// evictBatch exports a tenth of MaxFlows (at least one), the flows whose next timer is nearest:
+// those idle longest or closest to their active timeout. They end with lack of resources (RFC
+// 5102), as a full table would also end them in an exporter. A tenth keeps the sort that picks them
+// rare: the next one is due only after that many new flows.
+func (tab *FlowTable) evictBatch(when DateTimeNanoseconds) {
+	n := tab.MaxFlows / 10
+	if n < 1 {
+		n = 1
+	}
+	victims := make([]Flow, 0, len(tab.flows))
+	for _, f := range tab.flowlist {
+		if f != nil && f.Active() {
+			victims = append(victims, f)
+		}
+	}
+	sort.Slice(victims, func(i, j int) bool { return victims[i].nextEvent() < victims[j].nextEvent() })
+	if n > len(victims) {
+		n = len(victims)
+	}
+	tab.expiring = true
+	for _, f := range victims[:n] {
+		f.ExportWithoutContext(FlowEndReasonLackOfResources, when, when)
+	}
+	tab.expiring = false
+	atomic.AddUint64(&tab.Stats.Evicted, uint64(n))
+	if tab.SortOutput == SortTypeExpiryTime {
+		tab.flushAllExports()
+	} else if tab.SortOutput != SortTypeNone {
+		tab.flushExports()
+	}
+}
+
+// EvictedFlows returns how many flows were exported early because the table was at MaxFlows. Safe
+// to call concurrently with Event.
+func (tab *FlowTable) EvictedFlows() uint64 {
+	return atomic.LoadUint64(&tab.Stats.Evicted)
 }
 
 // DroppedFlows returns how many new flows were refused because the table was at MaxFlows. Safe to
